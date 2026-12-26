@@ -20,9 +20,11 @@ import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import lombok.RequiredArgsConstructor;
+import org.apache.fineract.portfolio.client.domain.ClientIdentifierStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Component;
@@ -42,6 +44,19 @@ public class ExistingClientLookupRepository {
           + " c.middlename, c.lastname, c.fullname, c.email_address, c.mobile_no,"
           + " c.date_of_birth FROM m_client c";
 
+  /** The typed ID is the external id or, for a person, an active identifier of the same client. */
+  private static final String SAME_ID =
+      "("
+          + normalized("c.external_id")
+          + " = ? OR ((c.legal_form_enum IS NULL OR c.legal_form_enum <> "
+          + ExistingClientRecord.LEGAL_FORM_ENTITY
+          + ") AND EXISTS (SELECT 1 FROM m_client_identifier ci WHERE ci.client_id = c.id"
+          + " AND ci.status = "
+          + ClientIdentifierStatus.ACTIVE.getValue()
+          + " AND "
+          + normalized("ci.document_key")
+          + " = ?)))";
+
   private static final String LOOKUP_COLUMNS =
       "token, client_id, registration_id, channel, created_at, expires_at, birthdate_failures,"
           + " code_failures, send_count, last_sent_at, birthdate_verified, code_verified,"
@@ -50,26 +65,28 @@ public class ExistingClientLookupRepository {
   private final JdbcTemplate jdbcTemplate;
 
   /**
-   * Finds the client whose external id (CURP or RFC, compared without case) and account number both
-   * match. Several account-number spellings may be given (as typed, zero padded).
+   * Finds the client whose ID and account number both match. The ID is the external id or, for a
+   * person, any active client identifier (CURP, RFC, INE, passport...); case, spaces and hyphens on
+   * file make no difference. Several account-number spellings may be given (as typed, zero padded).
+   *
+   * @param id the typed ID in upper case, without spaces or hyphens
    */
-  public Optional<ExistingClientRecord> findClient(String externalId, List<String> accountNumbers) {
+  public Optional<ExistingClientRecord> findClient(String id, List<String> accountNumbers) {
     if (accountNumbers.isEmpty()) {
       return Optional.empty();
     }
     String placeholders = String.join(",", accountNumbers.stream().map(a -> "?").toList());
-    String sql =
-        CLIENT_SELECT
-            + " WHERE UPPER(c.external_id) = ? AND c.account_no IN ("
-            + placeholders
-            + ")";
-    Object[] args = new Object[accountNumbers.size() + 1];
-    args[0] = externalId;
-    for (int i = 0; i < accountNumbers.size(); i++) {
-      args[i + 1] = accountNumbers.get(i);
-    }
-    List<ExistingClientRecord> rows = jdbcTemplate.query(sql, CLIENT_MAPPER, args); // NOSONAR
+    String sql = CLIENT_SELECT + " WHERE c.account_no IN (" + placeholders + ") AND " + SAME_ID;
+    List<Object> args = new ArrayList<>(accountNumbers);
+    args.add(id);
+    args.add(id);
+    List<ExistingClientRecord> rows =
+        jdbcTemplate.query(sql, CLIENT_MAPPER, args.toArray()); // NOSONAR
     return rows.size() == 1 ? Optional.of(rows.get(0)) : Optional.empty();
+  }
+
+  private static String normalized(String column) {
+    return "REPLACE(REPLACE(UPPER(" + column + "), ' ', ''), '-', '')";
   }
 
   public Optional<ExistingClientRecord> findClientById(Long clientId) {

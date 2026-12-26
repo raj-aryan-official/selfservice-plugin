@@ -12,6 +12,7 @@ Endpoints under `/v1/self/` for customer self-registration, login, and password 
 | Endpoint | Method | Description |
 |---|---|---|
 | `/v1/self/registration` | `POST` | Self-registration & enrollment — customers sign up and receive a verification token |
+| `/v1/self/registration/existing-client/*` | `POST` | Online access for a customer who is already a client: `lookup`, `verify`, `resend`, `confirm`, `complete` |
 | `/v1/self/authentication` | `POST` | Login (HTTP Basic Auth) — returns a session token |
 | `/v1/self/password` | `POST` | Forgot password / reset — request a reset token and renew the password |
 | `/v1/self/user` | `PUT` | Change password (step-up protected when enabled) |
@@ -23,6 +24,24 @@ Endpoints under `/v1/self/` for customer self-registration, login, and password 
 2. A verification token is sent via email or SMS.
 3. Customer confirms registration with the token.
 4. Account is activated and the customer can log in.
+
+## Existing Clients
+
+A customer who already is a client gets online access without a new registration. Each step is a `POST` under `/v1/self/registration/existing-client/`:
+
+1. `lookup` with `externalId` and `accountNumber` finds the client and answers a `lookupId`, masked contact data and the `channels` that can receive a code.
+2. `verify` with `lookupId`, `birthDate` and `channel` (`email` or `mobile`) sends a code to the contact on file. For a company, `birthDate` is the constitution date. `resend` sends a new code.
+3. `confirm` with `lookupId` and `code` checks the code.
+4. `complete` with `lookupId`, `code`, `password` and, when `confirm` asked for it, `username` creates the user.
+
+`externalId` is the ID the customer types, with 6 to 20 letters or digits. Case, spaces and hyphens make no difference. It has to match, for the client with that account number:
+
+- the external ID of the client, or
+- for a person, any active client identifier, such as a CURP, RFC, INE or passport. Identifiers of a company are not searched.
+
+When nothing matches, the answer is always the same `404`. A customer whose ID is not on file needs staff to add it as a client identifier.
+
+`channels` includes `mobile` only when the mobile number on file has at least 10 digits and an SMS or WhatsApp channel is available. Without any usable contact, `lookup` answers `409`.
 
 ## Locked users
 

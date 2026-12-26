@@ -31,6 +31,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -43,6 +45,8 @@ import org.apache.fineract.infrastructure.security.service.PlatformPasswordEncod
 import org.apache.fineract.portfolio.client.domain.Client;
 import org.apache.fineract.portfolio.client.domain.ClientRepositoryWrapper;
 import org.apache.fineract.selfservice.notification.SelfServiceNotificationEvent;
+import org.apache.fineract.selfservice.notification.service.MobileChannelCheck;
+import org.apache.fineract.selfservice.notification.service.SelfServiceNotificationService;
 import org.apache.fineract.selfservice.notification.util.BusinessDatesContext;
 import org.apache.fineract.selfservice.registration.domain.SelfServiceRegistration;
 import org.apache.fineract.selfservice.registration.domain.SelfServiceRegistrationRepository;
@@ -58,18 +62,22 @@ import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.i18n.LocaleContextHolder;
 import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 /**
  * Fast onboarding of a client that already has a full profile in Fineract ("Ya soy cliente").
  *
  * <ol>
- *   <li>{@code lookup}: CURP/RFC (external id) + client number. Answers a masked profile and an
- *       opaque {@code lookupId}; any mismatch answers the same 404.
+ *   <li>{@code lookup}: an ID on file (external id or, for a person, an active client identifier
+ *       such as CURP, RFC, INE or passport) + client number. Answers a masked profile and an opaque
+ *       {@code lookupId}; any mismatch answers the same 404.
  *   <li>{@code verify}: birth date (person) or constitution date (entity). On a match a code is
- *       sent to the email or the mobile number on file, never to a value typed by the caller.
+ *       sent to the email or the mobile number on file, never to a value typed by the caller. The
+ *       mobile number counts only when it is complete and an SMS or WhatsApp channel is available.
  *   <li>{@code resend}: new code, with a cooldown and a maximum.
  *   <li>{@code confirm}: checks the code and opens the completion window (biometrics happen in the
  *       app meanwhile).
@@ -88,7 +96,7 @@ public class ExistingClientOnboardingService {
 
   static final String PROP = "fineract.selfservice.existing-client.";
 
-  private static final Pattern EXTERNAL_ID = Pattern.compile("^[A-Z0-9&Ñ]{12,18}$");
+  private static final Pattern EXTERNAL_ID = Pattern.compile("^[A-Z0-9&Ñ]{6,20}$");
   private static final Pattern ACCOUNT_NUMBER = Pattern.compile("^\\d{1,20}$");
   private static final Pattern LOOKUP_ID = Pattern.compile("^[a-f0-9]{32}$");
   private static final Pattern CODE = Pattern.compile("^[A-Za-z0-9]{4,12}$");
@@ -116,13 +124,15 @@ public class ExistingClientOnboardingService {
   private final TransactionDateUtil transactionDateUtil;
   private final ApplicationEventPublisher applicationEventPublisher;
   private final Environment env;
+  private final SelfServiceNotificationService notificationService;
+  private final PlatformTransactionManager transactionManager;
 
   // ---------------------------------------------------------------------------------- lookup
 
-  @Transactional
+  /** The mobile channel check can take seconds, so only the insert runs in a transaction. */
   public Map<String, Object> lookup(String json, HttpServletRequest httpRequest) {
     JsonObject body = parse(json, LOOKUP_PARAMS);
-    String externalId = upper(string(body, "externalId"));
+    String externalId = normalizedId(string(body, "externalId"));
     String accountNumber = trim(string(body, "accountNumber"));
     if (externalId == null || !EXTERNAL_ID.matcher(externalId).matches()) {
       throw invalid("externalId");
@@ -147,12 +157,12 @@ public class ExistingClientOnboardingService {
           ExistingClientOnboardingException.ALREADY_LINKED,
           "This client already has mobile banking access.");
     }
-    List<String> channels = channels(client);
+    List<String> channels = channels(client, client.hasMobile() && canReachMobile());
     if (channels.isEmpty()) {
       throw new ExistingClientOnboardingException(
           409,
           ExistingClientOnboardingException.NO_CONTACT,
-          "The client has no email or mobile number on file.");
+          "The client has no email or mobile number on file that can receive a code.");
     }
 
     LocalDateTime now = now();
@@ -162,7 +172,11 @@ public class ExistingClientOnboardingService {
     lookup.setCreatedAt(now);
     lookup.setExpiresAt(now.plusMinutes(intProp("lookup-ttl-minutes", 15)));
     lookup.setClientIp(ip);
-    lookupRepository.insert(lookup);
+    inTransaction(
+        () -> {
+          lookupRepository.insert(lookup);
+          return null;
+        });
 
     Map<String, Object> out = new LinkedHashMap<>();
     out.put("lookupId", lookup.getToken());
@@ -177,12 +191,19 @@ public class ExistingClientOnboardingService {
 
   // ---------------------------------------------------------------------------------- verify
 
-  @Transactional(noRollbackFor = ExistingClientOnboardingException.class)
   public Map<String, Object> verify(String json) {
     JsonObject body = parse(json, VERIFY_PARAMS);
-    ExistingClientLookup lookup = activeLookup(string(body, "lookupId"));
+    String lookupId = string(body, "lookupId");
+    activeLookup(lookupId);
     LocalDate typed = date(string(body, "birthDate"));
     String channel = channel(string(body, "channel"));
+    boolean mobileReachable = CHANNEL_MOBILE.equals(channel) && canReachMobile();
+    return inTransaction(() -> verify(lookupId, typed, channel, mobileReachable));
+  }
+
+  private Map<String, Object> verify(
+      String lookupId, LocalDate typed, String channel, boolean mobileReachable) {
+    ExistingClientLookup lookup = activeLookup(lookupId);
     ExistingClientRecord client = clientOf(lookup);
 
     LocalDate expected = client.referenceDate();
@@ -212,19 +233,29 @@ public class ExistingClientOnboardingService {
       throw new ExistingClientOnboardingException(
           403, ExistingClientOnboardingException.VERIFICATION_FAILED, "The data does not match.");
     }
-    return sendCode(lookup, client, channel);
+    return sendCode(lookup, client, channel, mobileReachable);
   }
 
-  @Transactional
   public Map<String, Object> resend(String json) {
     JsonObject body = parse(json, RESEND_PARAMS);
-    ExistingClientLookup lookup = activeLookup(string(body, "lookupId"));
+    String lookupId = string(body, "lookupId");
+    ExistingClientLookup current = verifiedLookup(lookupId);
+    String requested = string(body, "channel");
+    String channel = requested == null ? current.getChannel() : channel(requested);
+    boolean mobileReachable = CHANNEL_MOBILE.equals(channel) && canReachMobile();
+    return inTransaction(
+        () -> {
+          ExistingClientLookup lookup = verifiedLookup(lookupId);
+          return sendCode(lookup, clientOf(lookup), channel, mobileReachable);
+        });
+  }
+
+  private ExistingClientLookup verifiedLookup(String lookupId) {
+    ExistingClientLookup lookup = activeLookup(lookupId);
     if (!lookup.isBirthDateVerified()) {
       throw sessionExpired();
     }
-    String requested = string(body, "channel");
-    String channel = requested == null ? lookup.getChannel() : channel(requested);
-    return sendCode(lookup, clientOf(lookup), channel);
+    return lookup;
   }
 
   // ---------------------------------------------------------------------------------- confirm
@@ -310,8 +341,11 @@ public class ExistingClientOnboardingService {
   // ---------------------------------------------------------------------------------- helpers
 
   private Map<String, Object> sendCode(
-      ExistingClientLookup lookup, ExistingClientRecord client, String channel) {
-    if (!channels(client).contains(channel)) {
+      ExistingClientLookup lookup,
+      ExistingClientRecord client,
+      String channel,
+      boolean mobileReachable) {
+    if (!channels(client, mobileReachable).contains(channel)) {
       throw new ExistingClientOnboardingException(
           400,
           ExistingClientOnboardingException.CHANNEL_UNAVAILABLE,
@@ -444,15 +478,40 @@ public class ExistingClientOnboardingService {
         .orElseThrow(ExistingClientOnboardingService::sessionExpired);
   }
 
-  static List<String> channels(ExistingClientRecord client) {
+  static List<String> channels(ExistingClientRecord client, boolean mobileReachable) {
     List<String> channels = new ArrayList<>();
     if (client.hasEmail()) {
       channels.add(CHANNEL_EMAIL);
     }
-    if (client.hasMobile()) {
+    if (client.hasMobile() && mobileReachable) {
       channels.add(CHANNEL_MOBILE);
     }
     return channels;
+  }
+
+  /** Call it with no transaction open. */
+  private boolean canReachMobile() {
+    return MobileChannelCheck.canReachMobile(notificationService, true, null);
+  }
+
+  /** Runs in a transaction that also keeps the counted failures of a refused attempt. */
+  private <T> T inTransaction(Supplier<T> action) {
+    AtomicReference<ExistingClientOnboardingException> refusal = new AtomicReference<>();
+    T result =
+        new TransactionTemplate(transactionManager)
+            .execute(
+                status -> {
+                  try {
+                    return action.get();
+                  } catch (ExistingClientOnboardingException e) {
+                    refusal.set(e);
+                    return null;
+                  }
+                });
+    if (refusal.get() != null) {
+      throw refusal.get();
+    }
+    return result;
   }
 
   static List<String> accountNumberCandidates(String typed) {
@@ -627,9 +686,8 @@ public class ExistingClientOnboardingService {
     return trimmed.isEmpty() ? null : trimmed;
   }
 
-  private static String upper(String value) {
-    String trimmed = trim(value);
-    return trimmed == null ? null : trimmed.toUpperCase(java.util.Locale.ROOT);
+  private static String normalizedId(String value) {
+    return value == null ? null : value.replaceAll("[\\s-]", "").toUpperCase(java.util.Locale.ROOT);
   }
 
   static String clientIp(HttpServletRequest request) {
