@@ -80,8 +80,9 @@ public record ExistingClientRecord(
     return email != null && !email.isBlank();
   }
 
+  /** Whether the mobile number on file is long enough to receive a code. */
   public boolean hasMobile() {
-    return mobile != null && !mobile.isBlank();
+    return ExistingClientMasker.usernameFromMobile(mobile) != null;
   }
 
   private static String nullToEmpty(String value) {

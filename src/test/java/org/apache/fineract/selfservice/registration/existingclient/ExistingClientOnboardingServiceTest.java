@@ -7,6 +7,7 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -19,11 +20,13 @@ import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import org.apache.fineract.infrastructure.core.util.TransactionDateUtil;
 import org.apache.fineract.infrastructure.security.service.PlatformPasswordEncoder;
 import org.apache.fineract.portfolio.client.domain.Client;
 import org.apache.fineract.portfolio.client.domain.ClientRepositoryWrapper;
 import org.apache.fineract.selfservice.notification.SelfServiceNotificationEvent;
+import org.apache.fineract.selfservice.notification.service.SelfServiceNotificationService;
 import org.apache.fineract.selfservice.registration.domain.SelfServiceRegistration;
 import org.apache.fineract.selfservice.registration.domain.SelfServiceRegistrationRepository;
 import org.apache.fineract.selfservice.registration.domain.SelfServiceRequestType;
@@ -34,14 +37,20 @@ import org.apache.fineract.selfservice.useradministration.domain.AppSelfServiceU
 import org.apache.fineract.selfservice.useradministration.service.AppSelfServiceUserReadPlatformService;
 import org.apache.fineract.useradministration.domain.PasswordValidationPolicy;
 import org.apache.fineract.useradministration.domain.PasswordValidationPolicyRepository;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.core.env.Environment;
+import org.springframework.transaction.PlatformTransactionManager;
 
 @ExtendWith(MockitoExtension.class)
 class ExistingClientOnboardingServiceTest {
@@ -63,6 +72,8 @@ class ExistingClientOnboardingServiceTest {
   @Mock private TransactionDateUtil transactionDateUtil;
   @Mock private ApplicationEventPublisher eventPublisher;
   @Mock private Environment env;
+  @Mock private SelfServiceNotificationService notificationService;
+  @Mock private PlatformTransactionManager transactionManager;
   @Mock private HttpServletRequest httpRequest;
 
   private ExistingClientOnboardingService service;
@@ -83,13 +94,22 @@ class ExistingClientOnboardingServiceTest {
             writeService,
             transactionDateUtil,
             eventPublisher,
-            env);
+            env,
+            notificationService,
+            transactionManager);
+    mobileChannel(true);
     lenient().when(transactionDateUtil.getCurrentTenantLocalDateTime()).thenReturn(NOW);
     lenient()
         .when(env.getProperty(anyString(), eq(Integer.class), anyInt()))
         .thenAnswer(inv -> inv.getArgument(2));
     lenient().when(httpRequest.getRemoteAddr()).thenReturn("10.0.0.1");
     lenient().when(passwordEncoder.encode(any())).thenReturn("encoded");
+  }
+
+  private void mobileChannel(boolean available) {
+    lenient()
+        .when(notificationService.canReachMobile(true, null))
+        .thenReturn(CompletableFuture.completedFuture(available));
   }
 
   private static ExistingClientRecord person(String email, String mobile) {
@@ -123,6 +143,115 @@ class ExistingClientOnboardingServiceTest {
     assertThat(out.get("legalForm")).isEqualTo("PERSON");
     assertThat(out.toString()).doesNotContain("juan@example.com").doesNotContain("5512345678");
     verify(lookupRepository).insert(any());
+  }
+
+  /** MX-842 */
+  @ParameterizedTest
+  @CsvSource({"g1234-5678,G12345678", "' 1234 5678 90123 ',1234567890123", "abc123,ABC123"})
+  void lookupAcceptsAnyKindOfIdWithoutItsSeparators(String typed, String searched) {
+    when(lookupRepository.findClient(eq(searched), any()))
+        .thenReturn(Optional.of(person("a@b.mx", null)));
+
+    assertThat(service.lookup(lookupBody(typed), httpRequest)).containsKey("lookupId");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"", " - ", "A-12-34", "ABCDEFGHIJKLMNOPQRSTU", "G1234567'8", "G1234567%"})
+  void lookupRejectsAMalformedId(String typed) {
+    assertRefused(
+        () -> service.lookup(lookupBody(typed), httpRequest),
+        ExistingClientOnboardingException.INVALID_INPUT);
+    verify(lookupRepository, never()).findClient(any(), any());
+  }
+
+  /** Another spelling of the same ID does not give more attempts. */
+  @Test
+  void lookupCountsTheAttemptsPerNormalizedId() {
+    when(lookupRepository.findClient(any(), any())).thenReturn(Optional.empty());
+    for (String typed :
+        List.of("G12345678", "g12345678", "G-12345678", "G 12345678", "G1234567-8")) {
+      assertRefused(
+          () -> service.lookup(lookupBody(typed), httpRequest),
+          ExistingClientOnboardingException.NOT_FOUND);
+    }
+
+    assertRefused(
+        () -> service.lookup(lookupBody("G1-2345678"), httpRequest),
+        ExistingClientOnboardingException.TOO_MANY_REQUESTS);
+  }
+
+  @ParameterizedTest
+  @CsvSource({"5512345678,false", "551234567,true", "123,true"})
+  void lookupOffersTheMobileOnlyWhenACodeCanReachIt(String mobile, boolean channelAvailable) {
+    mobileChannel(channelAvailable);
+    when(lookupRepository.findClient(eq(EXTERNAL_ID), any()))
+        .thenReturn(Optional.of(person("a@b.mx", mobile)));
+    assertThat(service.lookup(lookupBody(EXTERNAL_ID), httpRequest))
+        .containsEntry("channels", List.of("email"));
+
+    when(lookupRepository.findClient(eq(EXTERNAL_ID), any()))
+        .thenReturn(Optional.of(person(null, mobile)));
+    assertRefused(
+        () -> service.lookup(lookupBody(EXTERNAL_ID), httpRequest),
+        ExistingClientOnboardingException.NO_CONTACT);
+  }
+
+  @Test
+  void mobileCodeIsRefusedWhenNoChannelIsAvailable() {
+    mobileChannel(false);
+    ExistingClientLookup lookup = lookup();
+    when(lookupRepository.findByToken(LOOKUP_ID)).thenReturn(Optional.of(lookup));
+    when(lookupRepository.findClientById(7L))
+        .thenReturn(Optional.of(person("a@b.mx", "5512345678")));
+
+    assertRefused(
+        () ->
+            service.verify(
+                "{\"lookupId\":\""
+                    + LOOKUP_ID
+                    + "\",\"birthDate\":\"1990-05-17\",\"channel\":\"mobile\"}"),
+        ExistingClientOnboardingException.CHANNEL_UNAVAILABLE);
+
+    lookup.setBirthDateVerified(true);
+    lookup.setChannel("mobile");
+    assertRefused(
+        () -> service.resend("{\"lookupId\":\"" + LOOKUP_ID + "\"}"),
+        ExistingClientOnboardingException.CHANNEL_UNAVAILABLE);
+    verify(tokenService, never()).generateToken();
+  }
+
+  /** The wait for the channel holds no database connection, and a refusal keeps the attempt. */
+  @Test
+  void verifyChecksTheChannelBeforeTheTransactionAndCommitsARefusal() {
+    when(lookupRepository.findByToken(LOOKUP_ID)).thenReturn(Optional.of(lookup()));
+    when(lookupRepository.findClientById(7L))
+        .thenReturn(Optional.of(person("a@b.mx", "5512345678")));
+
+    assertRefused(
+        () ->
+            service.verify(
+                "{\"lookupId\":\""
+                    + LOOKUP_ID
+                    + "\",\"birthDate\":\"1991-01-01\",\"channel\":\"mobile\"}"),
+        ExistingClientOnboardingException.VERIFICATION_FAILED);
+
+    InOrder order = inOrder(notificationService, transactionManager, lookupRepository);
+    order.verify(notificationService).canReachMobile(true, null);
+    order.verify(transactionManager).getTransaction(any());
+    order.verify(lookupRepository).update(any());
+    order.verify(transactionManager).commit(any());
+    verify(transactionManager, never()).rollback(any());
+  }
+
+  private static String lookupBody(String id) {
+    return "{\"externalId\":\"" + id + "\",\"accountNumber\":\"42\"}";
+  }
+
+  private static void assertRefused(ThrowingCallable call, String errorCode) {
+    assertThatThrownBy(call)
+        .isInstanceOfSatisfying(
+            ExistingClientOnboardingException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(errorCode));
   }
 
   @Test

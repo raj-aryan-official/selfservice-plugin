@@ -53,8 +53,11 @@ public class SelfServiceExistingClientApiResource {
   @Operation(
       summary = "Find an existing client",
       description =
-          "Body {externalId (CURP or RFC), accountNumber}. Answers lookupId, legalForm, maskedName,"
-              + " maskedEmail, maskedMobile and channels. Any mismatch answers 404.")
+          "Body {externalId, accountNumber}. externalId is the external id of the client or, for a"
+              + " person, any active client identifier (CURP, RFC, INE, passport): 6 to 20 letters"
+              + " or digits; case, spaces and hyphens make no difference. Answers lookupId,"
+              + " legalForm, maskedName, maskedEmail, maskedMobile and channels (mobile only when a"
+              + " code can reach the number on file). Any mismatch answers 404.")
   @ApiResponses({
     @ApiResponse(responseCode = "200", description = "OK"),
     @ApiResponse(responseCode = "400", description = "Invalid input"),
