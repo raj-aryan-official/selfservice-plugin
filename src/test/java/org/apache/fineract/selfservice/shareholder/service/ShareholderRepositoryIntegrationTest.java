@@ -32,6 +32,26 @@ class ShareholderRepositoryIntegrationTest {
 
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
+  void rapidResubmissionKeepsASeparateReviewTimestamp(boolean mariaDb) throws Exception {
+    final var repository = new ShareholderRepository(ShareholderTestDatabase.prepare(mariaDb));
+    repository.insert(10L, "ACC-1", declared("25", "ana@example.org"), NOW);
+    final Long id = repository.findByFolio("ACC-1", NORTH).orElseThrow().id();
+
+    repository.markSubmitted(
+        id, "{}", ShareholderVerificationService.nextSubmissionTime(NOW, null));
+    final LocalDateTime reviewed = repository.findById(id).orElseThrow().submittedAt();
+    repository.decide(id, Status.IN_PROGRESS, 5L, null, "Please correct", NOW);
+    final LocalDateTime resubmitted =
+        ShareholderVerificationService.nextSubmissionTime(NOW, reviewed);
+    repository.markSubmitted(id, "{}", resubmitted);
+
+    assertThat(repository.findById(id).orElseThrow().submittedAt())
+        .isEqualTo(NOW.plusSeconds(1))
+        .isNotEqualTo(reviewed);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
   void followsAShareholderFromTheEnrolmentToTheDecision(boolean mariaDb) throws Exception {
     final var jdbc = ShareholderTestDatabase.prepare(mariaDb);
     final var repository = new ShareholderRepository(jdbc);

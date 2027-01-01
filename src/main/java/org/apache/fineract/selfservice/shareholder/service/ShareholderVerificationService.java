@@ -176,7 +176,10 @@ public class ShareholderVerificationService {
                 return null;
               });
           repository.removeUnsentDocuments(locked.id());
-          repository.markSubmitted(locked.id(), submission.toString(), tenantNow());
+          repository.markSubmitted(
+              locked.id(),
+              submission.toString(),
+              nextSubmissionTime(tenantNow(), locked.submittedAt()));
         });
   }
 
@@ -324,6 +327,16 @@ public class ShareholderVerificationService {
     return () -> {
       throw exception;
     };
+  }
+
+  // The review API uses submittedAt to detect stale decisions. The database stores seconds,
+  // so a rapid resubmission must advance the value even if the tenant clock has not ticked.
+  static LocalDateTime nextSubmissionTime(
+      final LocalDateTime now, final LocalDateTime previousSubmission) {
+    final LocalDateTime seconds = now.truncatedTo(ChronoUnit.SECONDS);
+    return previousSubmission == null || seconds.isAfter(previousSubmission)
+        ? seconds
+        : previousSubmission.truncatedTo(ChronoUnit.SECONDS).plusSeconds(1);
   }
 
   private LocalDateTime tenantNow() {
